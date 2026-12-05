@@ -165,3 +165,87 @@ def test_research_lifecycle_export_and_followup(tmp_path: Path):
         not_found = client.get("/api/research/does-not-exist")
         assert not_found.status_code == 404
     storage.close()
+
+
+def test_serverless_inline_mode_and_stateless_followup(monkeypatch, tmp_path: Path):
+    monkeypatch.setenv("VERCEL", "1")
+    from app.config import load_settings
+
+    cfg = load_settings()
+    assert cfg.is_serverless is True
+    assert cfg.execution_mode == "inline"
+
+    settings = Settings(
+        gemini_api_key="AIzaTestKey123456789012345",
+        groq_api_key="",
+        tavily_api_key="",
+        llm_provider="auto",
+        gemini_model="gemini-3.5-flash-lite",
+        groq_model="openai/gpt-oss-120b",
+        app_host="127.0.0.1",
+        app_port=8000,
+        database_path=tmp_path / "serverless.db",
+        log_level="INFO",
+        request_timeout_seconds=10.0,
+        max_upload_bytes=1024 * 1024,
+        cors_origins=[],
+        is_serverless=True,
+        execution_mode="inline",
+    )
+    storage = ResearchStorage(settings.database_path)
+
+    def llm_handler(request: httpx.Request) -> httpx.Response:
+        prompt_text = request.content.decode()
+        if "search_queries" in prompt_text:
+            content = json.dumps({"objective": "Analyze inline doc", "sub_questions": ["Key point?"], "search_queries": ["key point"]})
+        elif "knowledge_gaps" in prompt_text:
+            content = json.dumps({"facts": ["Inline document states latency dropped 40% [1]."], "interpretations": [], "contradictions": [], "knowledge_gaps": [], "confidence_note": "Single inline doc."})
+        elif "Follow-up Question" in prompt_text:
+            content = "Latency dropped 40% per the inline document [1]."
+        else:
+            content = "## Executive Summary\nLatency dropped 40% [1]."
+        return httpx.Response(200, json={"candidates": [{"content": {"parts": [{"text": content}]}}]})
+
+    agent = ResearchAgent(
+        settings,
+        storage,
+        llm_client=LLMClient(settings, http_client=httpx.AsyncClient(transport=httpx.MockTransport(llm_handler))),
+    )
+    app = create_app(settings=settings, storage=storage, agent=agent)
+
+    with TestClient(app) as client:
+        health = client.get("/health").json()
+        assert health["serverless"] is True
+        assert health["execution_mode"] == "inline"
+
+        res = client.post(
+            "/api/research",
+            json={
+                "question": "What happened to latency?",
+                "depth": "quick",
+                "use_web_search": False,
+                "document_ids": ["remote-doc-1"],
+                "inline_documents": [
+                    {
+                        "doc_id": "remote-doc-1",
+                        "filename": "report.txt",
+                        "text": "Latency dropped 40% after caching.",
+                    }
+                ],
+            },
+        )
+        assert res.status_code == 200
+        session_data = res.json()
+        assert session_data["status"] == "completed"
+        assert "[1]" in session_data["report_markdown"]
+
+        # Simulate follow-up hitting a fresh instance where session is NOT in SQLite
+        storage.delete_session(session_data["session_id"])
+        fu = client.post(
+            f"/api/research/{session_data['session_id']}/followup",
+            json={"question": "How much did latency drop?", "session_context": session_data},
+        )
+        assert fu.status_code == 200
+        assert fu.json()["citations_used"] == ["1"]
+
+    storage.close()

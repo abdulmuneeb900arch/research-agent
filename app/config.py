@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -94,6 +95,8 @@ class Settings:
     request_timeout_seconds: float
     max_upload_bytes: int
     cors_origins: list[str]
+    is_serverless: bool = False
+    execution_mode: str = "background"
 
     @property
     def secrets_tuple(self) -> tuple[str, ...]:
@@ -128,10 +131,22 @@ def load_settings() -> Settings:
     if provider not in {"auto", "gemini", "groq"}:
         provider = "auto"
 
-    db_raw = (os.getenv("DATABASE_PATH") or "./data/research_agent.db").strip()
-    db_path = Path(db_raw)
-    if not db_path.is_absolute():
-        db_path = (BASE_DIR / db_path).resolve()
+    is_serverless = bool(os.getenv("VERCEL") or os.getenv("VERCEL_ENV") or os.getenv("AWS_LAMBDA_FUNCTION_NAME"))
+    exec_mode_raw = (os.getenv("EXECUTION_MODE") or "").strip().lower()
+    if exec_mode_raw in {"inline", "background"}:
+        execution_mode = exec_mode_raw
+    else:
+        execution_mode = "inline" if is_serverless else "background"
+
+    db_env = (os.getenv("DATABASE_PATH") or "").strip()
+    if db_env:
+        db_path = Path(db_env)
+        if not db_path.is_absolute():
+            db_path = (BASE_DIR / db_path).resolve()
+    elif is_serverless:
+        db_path = Path(tempfile.gettempdir()) / "research_agent.db"
+    else:
+        db_path = (BASE_DIR / "data" / "research_agent.db").resolve()
 
     max_mb = _bounded_int(os.getenv("MAX_UPLOAD_MB"), 10, 1, 50)
     cors_raw = (os.getenv("CORS_ORIGINS") or "").strip()
@@ -158,6 +173,8 @@ def load_settings() -> Settings:
         ),
         max_upload_bytes=max_mb * 1024 * 1024,
         cors_origins=cors_origins,
+        is_serverless=is_serverless,
+        execution_mode=execution_mode,
     )
 
 

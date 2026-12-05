@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
+
+logger = logging.getLogger(__name__)
 
 from app.models import (
     AnalysisInsights,
@@ -29,15 +33,56 @@ class ResearchStorage:
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self.storage_mode = "persistent_sqlite"
+        self._conn = self._connect_with_fallback(db_path)
         self._conn.row_factory = sqlite3.Row
-        self._init_schema()
+        try:
+            self._init_schema()
+        except (OSError, sqlite3.OperationalError) as exc:
+            logger.warning("SQLite schema init failed (%s); switching to in-memory SQLite.", exc)
+            self._conn.close()
+            self.storage_mode = "in_memory"
+            self._conn = sqlite3.connect(":memory:", check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+            self._init_schema()
+
+    def _connect_with_fallback(self, requested_path: Path) -> sqlite3.Connection:
+        """Open SQLite DB, falling back safely to /tmp or :memory: on read-only filesystems."""
+        try:
+            requested_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(requested_path), check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            self.db_path = requested_path
+            if str(requested_path).startswith(tempfile.gettempdir()):
+                self.storage_mode = "ephemeral_tmp"
+            return conn
+        except (OSError, sqlite3.OperationalError) as exc:
+            logger.warning(
+                "Primary SQLite path '%s' unavailable (%s); falling back to temp/memory.",
+                requested_path,
+                exc,
+            )
+
+        tmp_path = Path(tempfile.gettempdir()) / "research_agent.db"
+        try:
+            tmp_path.parent.mkdir(parents=True, exist_ok=True)
+            conn = sqlite3.connect(str(tmp_path), check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            self.db_path = tmp_path
+            self.storage_mode = "ephemeral_tmp"
+            return conn
+        except (OSError, sqlite3.OperationalError) as exc:
+            logger.warning(
+                "Temp SQLite path '%s' unavailable (%s); using in-memory SQLite.",
+                tmp_path,
+                exc,
+            )
+            self.storage_mode = "in_memory"
+            return sqlite3.connect(":memory:", check_same_thread=False)
 
     def _init_schema(self) -> None:
         with self._lock:
-            self._conn.execute("PRAGMA journal_mode=WAL;")
             self._conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS documents (

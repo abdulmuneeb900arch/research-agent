@@ -5,19 +5,24 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import sys
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import AsyncGenerator
 
+_PROJECT_ROOT = str(Path(__file__).resolve().parent.parent)
+if _PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, _PROJECT_ROOT)
+
 from fastapi import FastAPI, File, HTTPException, Request, Response, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 
 from app import __version__
 from app.agent import ResearchAgent
-from app.config import BASE_DIR, Settings, configure_logging, load_settings
+from app.config import BASE_DIR, Settings, configure_logging, load_settings, redact_secrets
 from app.document_processor import chunk_text, extract_text_from_bytes
 from app.models import FollowUpEntry, FollowUpRequest, ResearchRequest, ResearchSession, UploadedDocument
 from app.security import sanitize_filename, validate_upload
@@ -81,6 +86,15 @@ def create_app(
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
+    @app.exception_handler(Exception)
+    async def unhandled_exception_handler(request: Request, exc: Exception):
+        safe_msg = redact_secrets(str(exc), cfg.secrets_tuple)
+        logger.exception("Unhandled error on %s %s: %s", request.method, request.url.path, safe_msg)
+        return JSONResponse(
+            status_code=500,
+            content={"detail": "Internal server error. Check server logs for details."},
+        )
+
     @app.get("/", include_in_schema=False)
     async def index():
         index_file = STATIC_DIR / "index.html"
@@ -95,6 +109,9 @@ def create_app(
             "version": __version__,
             "providers": cfg.available_providers(),
             "search_configured": cfg.has_tavily(),
+            "storage_mode": store.storage_mode,
+            "execution_mode": cfg.execution_mode,
+            "serverless": cfg.is_serverless,
         }
 
     @app.get("/api/config")
@@ -107,6 +124,9 @@ def create_app(
             "search_configured": cfg.has_tavily(),
             "max_upload_mb": cfg.max_upload_bytes // (1024 * 1024),
             "allowed_extensions": [".txt", ".md", ".csv", ".json", ".pdf"],
+            "execution_mode": cfg.execution_mode,
+            "serverless": cfg.is_serverless,
+            "storage_mode": store.storage_mode,
         }
 
     # --- Documents ---
@@ -124,7 +144,7 @@ def create_app(
 
         chunks = chunk_text(extracted)
         doc_id = str(uuid.uuid4())
-        return store.save_document(
+        saved = store.save_document(
             doc_id=doc_id,
             filename=safe_name,
             file_type=ext,
@@ -132,6 +152,9 @@ def create_app(
             full_text=extracted,
             chunks=chunks,
         )
+        if cfg.is_serverless:
+            saved.extracted_text = extracted[:200_000]
+        return saved
 
     @app.get("/api/documents", response_model=list[UploadedDocument])
     async def list_documents():
@@ -146,13 +169,14 @@ def create_app(
     # --- Research Runs ---
 
     @app.post("/api/research", response_model=ResearchSession, status_code=202)
-    async def start_research(payload: ResearchRequest):
+    async def start_research(payload: ResearchRequest, response: Response):
         if not cfg.available_providers():
             raise HTTPException(
                 status_code=503,
                 detail="No LLM provider API key configured on the server.",
             )
-        if not payload.use_web_search and not payload.document_ids:
+        has_docs = bool(payload.document_ids or payload.inline_documents)
+        if not payload.use_web_search and not has_docs:
             raise HTTPException(
                 status_code=400,
                 detail="Enable web search or select at least one uploaded document.",
@@ -160,13 +184,20 @@ def create_app(
 
         if payload.document_ids:
             found_docs = store.get_documents_with_chunks(payload.document_ids)
-            if len(found_docs) != len(set(payload.document_ids)):
+            found_ids = {d["doc_id"] for d in found_docs}
+            inline_ids = {d.doc_id for d in payload.inline_documents}
+            missing = set(payload.document_ids) - found_ids - inline_ids
+            if missing:
                 raise HTTPException(
                     status_code=400,
                     detail="One or more selected document IDs were not found.",
                 )
 
         session = research_agent.create_initial_session(payload)
+        if cfg.execution_mode == "inline":
+            response.status_code = 200
+            return await research_agent.run_research(session.session_id, payload)
+
         task = asyncio.create_task(research_agent.run_research(session.session_id, payload))
         background_tasks.add(task)
         task.add_done_callback(background_tasks.discard)
@@ -216,6 +247,8 @@ def create_app(
     @app.post("/api/research/{session_id}/followup", response_model=FollowUpEntry)
     async def ask_followup(session_id: str, payload: FollowUpRequest):
         session = store.get_session(session_id)
+        if not session and payload.session_context and payload.session_context.session_id == session_id:
+            session = payload.session_context
         if not session:
             raise HTTPException(status_code=404, detail="Research session not found.")
         if session.status != "completed":

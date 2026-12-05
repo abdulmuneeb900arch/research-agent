@@ -7,6 +7,9 @@ const state = {
   currentSession: null,
   eventSource: null,
   selectedDocIds: new Set(),
+  docTextCache: new Map(),
+  serverless: false,
+  executionMode: "background",
   lastRequestPayload: null,
 };
 
@@ -234,6 +237,8 @@ async function fetchConfig() {
   try {
     const res = await fetch("/api/config");
     const cfg = await res.json();
+    state.serverless = Boolean(cfg.serverless);
+    state.executionMode = cfg.execution_mode || "background";
     el.capabilityPills.innerHTML = "";
 
     const llmPill = document.createElement("span");
@@ -246,6 +251,13 @@ async function fetchConfig() {
     searchPill.className = `pill ${cfg.search_configured ? "pill-ok" : "pill-warn"}`;
     searchPill.textContent = cfg.search_configured ? "Web Search: Tavily Ready" : "Web Search: Unconfigured";
     el.capabilityPills.appendChild(searchPill);
+
+    if (cfg.serverless) {
+      const modePill = document.createElement("span");
+      modePill.className = "pill pill-warn";
+      modePill.textContent = "Serverless Inline Mode (Ephemeral)";
+      el.capabilityPills.appendChild(modePill);
+    }
   } catch {
     el.capabilityPills.innerHTML = '<span class="pill pill-warn">Backend unreachable</span>';
   }
@@ -418,7 +430,13 @@ function renderSession(session) {
   // Report
   if (session.report_markdown) {
     el.reportToolbar.classList.remove("hidden");
-    el.exportReportLink.href = `/api/research/${encodeURIComponent(session.session_id)}/export`;
+    if (state.serverless) {
+      const blob = new Blob([session.report_markdown], { type: "text/markdown;charset=utf-8" });
+      el.exportReportLink.href = URL.createObjectURL(blob);
+      el.exportReportLink.download = `research_${session.session_id.slice(0, 8)}.md`;
+    } else {
+      el.exportReportLink.href = `/api/research/${encodeURIComponent(session.session_id)}/export`;
+    }
     renderSafeMarkdown(el.reportContent, session.report_markdown);
   } else if (session.status !== "completed" && session.status !== "failed") {
     el.reportToolbar.classList.add("hidden");
@@ -602,6 +620,13 @@ async function startResearch(payload) {
   state.lastRequestPayload = payload;
   el.runBtn.disabled = true;
 
+  if (state.executionMode === "inline") {
+    el.statusBadge.textContent = "running";
+    el.statusBadge.className = "status-badge status-running";
+    el.sessionMeta.textContent = "Running research pipeline inline...";
+    el.progressFill.style.width = "30%";
+  }
+
   try {
     const res = await fetch("/api/research", {
       method: "POST",
@@ -615,7 +640,9 @@ async function startResearch(payload) {
       return;
     }
     renderSession(data);
-    subscribeToSession(data.session_id);
+    if (!["completed", "failed"].includes(data.status)) {
+      subscribeToSession(data.session_id);
+    }
     loadHistory();
   } catch (err) {
     el.runBtn.disabled = false;
@@ -635,12 +662,21 @@ el.researchForm.addEventListener("submit", (e) => {
     .map((d) => d.trim())
     .filter(Boolean);
 
+  const inlineDocs = [];
+  if (state.serverless) {
+    for (const id of state.selectedDocIds) {
+      const cached = state.docTextCache.get(id);
+      if (cached) inlineDocs.push(cached);
+    }
+  }
+
   startResearch({
     question: el.questionInput.value.trim(),
     depth: el.depthSelect.value,
     provider: el.providerSelect.value,
     use_web_search: el.useWebSearch.checked,
     document_ids: Array.from(state.selectedDocIds),
+    inline_documents: inlineDocs,
     allowed_domains: domains,
   });
 });
@@ -675,6 +711,13 @@ el.uploadBtn.addEventListener("click", async () => {
       showError(el.uploadError, data.detail || "Upload failed.");
     } else {
       state.selectedDocIds.add(data.doc_id);
+      if (data.extracted_text) {
+        state.docTextCache.set(data.doc_id, {
+          doc_id: data.doc_id,
+          filename: data.filename,
+          text: data.extracted_text,
+        });
+      }
       el.fileInput.value = "";
       await loadDocuments();
     }
@@ -707,12 +750,16 @@ el.followupForm.addEventListener("submit", async (e) => {
   el.followupBtn.disabled = true;
   el.followupInput.disabled = true;
   try {
+    const body = { question: q, provider: el.providerSelect.value };
+    if (state.serverless && state.currentSession) {
+      body.session_context = state.currentSession;
+    }
     const res = await fetch(
       `/api/research/${encodeURIComponent(state.currentSessionId)}/followup`,
       {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ question: q, provider: el.providerSelect.value }),
+        body: JSON.stringify(body),
       }
     );
     const data = await res.json();
@@ -720,7 +767,12 @@ el.followupForm.addEventListener("submit", async (e) => {
       showError(el.followupError, data.detail || "Follow-up failed.");
     } else {
       el.followupInput.value = "";
-      await loadSession(state.currentSessionId);
+      if (state.serverless && state.currentSession) {
+        state.currentSession.followups = [...(state.currentSession.followups || []), data];
+        renderSession(state.currentSession);
+      } else {
+        await loadSession(state.currentSessionId);
+      }
     }
   } catch (err) {
     showError(el.followupError, `Error: ${err.message}`);

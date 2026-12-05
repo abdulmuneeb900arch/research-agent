@@ -21,6 +21,14 @@ SessionStatus = Literal[
 ]
 
 
+class InlineDocumentInput(BaseModel):
+    """Optional inline document text for stateless/serverless research runs."""
+
+    doc_id: str = Field(..., min_length=1, max_length=100)
+    filename: str = Field(..., min_length=1, max_length=120)
+    text: str = Field(..., min_length=1, max_length=250_000)
+
+
 class ResearchRequest(BaseModel):
     """Input payload to start a new research task."""
 
@@ -29,6 +37,7 @@ class ResearchRequest(BaseModel):
     provider: ProviderChoice = "auto"
     use_web_search: bool = True
     document_ids: list[str] = Field(default_factory=list, max_length=20)
+    inline_documents: list[InlineDocumentInput] = Field(default_factory=list, max_length=20)
     allowed_domains: list[str] = Field(default_factory=list, max_length=20)
 
     @field_validator("question")
@@ -55,6 +64,7 @@ class FollowUpRequest(BaseModel):
 
     question: str = Field(..., min_length=2, max_length=2000)
     provider: ProviderChoice = "auto"
+    session_context: Optional["ResearchSession"] = None
 
     @field_validator("question")
     @classmethod
@@ -127,6 +137,7 @@ class UploadedDocument(BaseModel):
     chunk_count: int
     preview: str
     created_at: str
+    extracted_text: Optional[str] = None
 
 
 class ResearchSession(BaseModel):

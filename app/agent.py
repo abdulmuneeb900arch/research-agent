@@ -9,13 +9,14 @@ import uuid
 from typing import Callable, Optional
 
 from app.config import Settings, redact_secrets
-from app.document_processor import rank_chunks
+from app.document_processor import chunk_text, rank_chunks
 from app.llm_client import LLMClient
 from app.models import (
     AnalysisInsights,
     ExecutionStep,
     FollowUpEntry,
     FollowUpRequest,
+    InlineDocumentInput,
     ResearchPlan,
     ResearchRequest,
     ResearchSession,
@@ -112,10 +113,11 @@ class ResearchAgent:
             self.storage.save_session(session)
 
             # Stage 2: Searching web sources
+            has_docs = bool(request.document_ids or request.inline_documents)
             web_raw: list[dict] = []
             if request.use_web_search:
                 if not self.settings.has_tavily():
-                    if not request.document_ids:
+                    if not has_docs:
                         raise RuntimeError(
                             "Web search is enabled, but TAVILY_API_KEY (or tavliy_api) is not configured "
                             "and no research documents were selected."
@@ -161,6 +163,7 @@ class ResearchAgent:
                 question=request.question,
                 web_raw=web_raw,
                 document_ids=request.document_ids,
+                inline_documents=request.inline_documents,
                 fetch_top_urls=cfg["fetch_top_urls"],
                 allowed_domains=request.allowed_domains,
             )
@@ -239,7 +242,7 @@ class ResearchAgent:
         prompt = (
             f"Research Question: {request.question}\n"
             f"Depth: {request.depth}\n"
-            f"Has uploaded documents: {bool(request.document_ids)}\n"
+            f"Has uploaded documents: {bool(request.document_ids or request.inline_documents)}\n"
             f"Web search enabled: {request.use_web_search}\n\n"
             f"Return JSON with keys:\n"
             f'- "objective": concise 1-sentence goal\n'
@@ -317,8 +320,9 @@ class ResearchAgent:
         question: str,
         web_raw: list[dict],
         document_ids: list[str],
-        fetch_top_urls: int,
-        allowed_domains: list[str],
+        inline_documents: list[InlineDocumentInput] | None = None,
+        fetch_top_urls: int = 0,
+        allowed_domains: list[str] | None = None,
     ) -> list[SourceEvidence]:
         sources: list[SourceEvidence] = []
         now = utc_now_iso()
@@ -358,9 +362,11 @@ class ResearchAgent:
             )
             cid += 1
 
+        seen_doc_ids: set[str] = set()
         if document_ids:
             docs = self.storage.get_documents_with_chunks(document_ids)
             for doc in docs:
+                seen_doc_ids.add(doc["doc_id"])
                 top_chunks = rank_chunks(question, doc["chunks"], top_k=3)
                 for chunk_idx, chunk_text_val, score in top_chunks:
                     sources.append(
@@ -377,6 +383,27 @@ class ResearchAgent:
                         )
                     )
                     cid += 1
+
+        for idoc in inline_documents or []:
+            if idoc.doc_id in seen_doc_ids:
+                continue
+            doc_chunks = chunk_text(idoc.text)
+            top_chunks = rank_chunks(question, doc_chunks, top_k=3)
+            for chunk_idx, chunk_text_val, score in top_chunks:
+                sources.append(
+                    SourceEvidence(
+                        citation_id=str(cid),
+                        title=f"{idoc.filename} (Section {chunk_idx + 1})",
+                        url=None,
+                        source_type="document",
+                        origin=idoc.filename,
+                        snippet=chunk_text_val[:260],
+                        excerpt=chunk_text_val[:1800],
+                        score=score,
+                        retrieved_at=now,
+                    )
+                )
+                cid += 1
 
         return sources
 
