@@ -9,6 +9,7 @@
   --primary: #2563eb;
   --primary-hover: #1d4ed8;
   --primary-bg: #eff6ff;
+  --header-bg: #7c3aed;
   --income: #059669;
   --income-bg: #ecfdf5;
   --expense: #dc2626;
@@ -30,6 +31,7 @@
   --primary: #3b82f6;
   --primary-hover: #2563eb;
   --primary-bg: rgba(96, 165, 250, 0.16);
+  --header-bg: #5b21b6;
   --income: #34d399;
   --income-bg: rgba(52, 211, 153, 0.16);
   --expense: #f87171;
@@ -79,6 +81,11 @@ button, input, select {
   align-items: center;
   gap: 16px;
   flex-wrap: wrap;
+  background: var(--header-bg);
+  color: #ffffff;
+  padding: 16px 20px;
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
 }
 
 .header h1 {
@@ -89,7 +96,7 @@ button, input, select {
 
 .subtitle {
   margin: 2px 0 0;
-  color: var(--muted);
+  color: rgba(255, 255, 255, 0.86);
   font-size: 13.5px;
 }
 
@@ -98,6 +105,23 @@ button, input, select {
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+
+.header-controls select,
+.header-controls input {
+  background: var(--surface);
+  color: var(--text);
+  border-color: rgba(255, 255, 255, 0.35);
+}
+
+.header-controls .btn-ghost {
+  color: #ffffff;
+  background: rgba(255, 255, 255, 0.16);
+}
+
+.header-controls .btn-ghost:hover {
+  background: rgba(255, 255, 255, 0.28);
+  color: #ffffff;
 }
 
 /* Cards */
