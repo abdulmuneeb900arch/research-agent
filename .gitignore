@@ -1,24 +1,5 @@
-# Environment & secrets
-.env
-.env.*
-!.env.example
-
-# Python
-.venv/
-venv/
-__pycache__/
-*.py[cod]
-*$py.class
-.pytest_cache/
-
-# Local runtime data & uploads
-data/
-uploads/
-*.db
-*.sqlite3
-
-# IDE / OS
-.vscode/
-.idea/
+# OS & editor files
 .DS_Store
 Thumbs.db
+.vscode/
+.idea/
